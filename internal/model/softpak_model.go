@@ -3,10 +3,12 @@ package model
 type (
 	SearchFileResult struct {
 		// Type TAX_BILL, EXPORT_XML
-		Type       string `json:"type"`
-		SearchText string `json:"searchText"`
-		Filename   string `json:"filename"`
-		Filepath   string `json:"filepath"`
+		Type                string `json:"type"`
+		SearchText          string `json:"searchText"`
+		Filename            string `json:"filename"`
+		Filepath            string `json:"filepath"`
+		Archived            bool   `json:"archived,omitempty"`
+		ArchiveDownloadPath string `json:"archiveDownloadPath,omitempty"`
 	}
 
 	// ExportFileListDTO Export 文件列表DTO

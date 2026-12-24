@@ -42,6 +42,10 @@ func DownloadTaxPdf(c echo.Context) error {
 	taxBillService := service.NewTaxBillService()
 	filePath, err := taxBillService.FindTaxBillFile(origin, dc)
 	if err != nil {
+		if _, dl, ok := service.FindArchivedFile(service.TaxBillArchiveSource(dc), origin); ok {
+			return c.String(http.StatusNotFound,
+				fmt.Sprintf("Download tax-bill pdf failed, %s is archived. Download zip: %s", origin, dl))
+		}
 		return c.String(http.StatusNotFound,
 			fmt.Sprintf("Download tax-bill pdf failed, %s is not found.", origin))
 	}
@@ -65,6 +69,9 @@ func DownloadTaxPdf(c echo.Context) error {
 // @Router       /download/xml/{dc}/{filename} [get]
 func DownloadExportXml(c echo.Context) error {
 	dc := strings.ToUpper(c.Param("dc"))
+	if dc == "" {
+		dc = strings.ToUpper(c.Param("country"))
+	}
 	filename := c.Param("filename")
 	needDownload := c.QueryParam("download")
 
@@ -92,6 +99,11 @@ func DownloadExportXml(c echo.Context) error {
 			return c.Attachment(filePath, filename)
 		}
 		return c.File(filePath)
+	}
+
+	if _, dl, ok := service.FindArchivedFile(service.ExportArchiveSource(dc), filename); ok {
+		log.Errorf("Download export XML failed, %s is archived. zip=%s", filename, dl)
+		return c.String(http.StatusNoContent, fmt.Sprintf("The file %s is archived. Download zip: %s", filename, dl))
 	}
 
 	log.Errorf("Download export XML failed, %s is not found.", filePath)

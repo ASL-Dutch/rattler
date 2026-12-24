@@ -67,7 +67,7 @@ func (s *TaxBillService) MoveTaxBillToBackup(filePath, country string) (string, 
 		SourceFile: filePath,
 		MoveTo:     targetPath,
 		// 如果启用冗余备份，则使用复制，否则使用移动
-		IsCopy:     config.GlobalConfig.IsKeepOriginalEnabled(country),
+		IsCopy: config.GlobalConfig.IsKeepOriginalEnabled(country),
 	}
 
 	// 通过消息队列发布文件移动请求
@@ -214,6 +214,12 @@ func (s *TaxBillService) FindTaxBillFile(filename, country string) (string, erro
 			logTaxBillDownloadLookup(trace, resolved, nil)
 			return resolved, nil
 		}
+	}
+
+	if _, dl, ok := FindArchivedFile(taxBillArchiveSource(country), filename); ok {
+		findErr := fmt.Errorf("税金单文件 %s 已归档，请下载 %s", filename, dl)
+		logTaxBillDownloadLookup(trace, "", findErr)
+		return "", findErr
 	}
 
 	findErr := fmt.Errorf("未找到税金单文件 %s", filename)

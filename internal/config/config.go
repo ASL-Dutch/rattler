@@ -49,6 +49,26 @@ type AppConfig struct {
 
 	// RabbitMQ configuration
 	RabbitMQ RabbitMQConfig `mapstructure:"rabbitmq"`
+
+	// Archive 历史文件压缩归档
+	Archive ArchiveConfig `mapstructure:"archive"`
+}
+
+// ArchiveConfig 归档进程与查询共用配置
+type ArchiveConfig struct {
+	Enabled     bool            `mapstructure:"enabled"`
+	RootDir     string          `mapstructure:"root-dir"`
+	ActiveYears int             `mapstructure:"active-years"`
+	WindowStart string          `mapstructure:"window-start"`
+	WindowEnd   string          `mapstructure:"window-end"`
+	Sources     []ArchiveSource `mapstructure:"sources"`
+}
+
+// ArchiveSource 一个归档来源
+type ArchiveSource struct {
+	ID      string `mapstructure:"id"`
+	Kind    string `mapstructure:"kind"`
+	Country string `mapstructure:"country"`
 }
 
 // LogConfig contains logging configuration
@@ -278,27 +298,132 @@ type RabbitMQExportConfig struct {
 	Queue string `mapstructure:"queue"`
 }
 
-// InitConfig initializes the global configuration from viper
-func InitConfig() error {
-	// Create new configuration instance
+// LoadConfig 只加载配置，不启动文件移动队列。归档进程使用。
+func LoadConfig() error {
 	config := &AppConfig{}
-
-	// Unmarshal configuration from viper
 	if err := viper.Unmarshal(config); err != nil {
 		return fmt.Errorf("unable to decode configuration: %v", err)
 	}
-
-	// Set global configuration
+	applyArchiveDefaults(config)
 	GlobalConfig = config
+	log.Infof("Configuration loaded successfully")
+	return nil
+}
+
+func applyArchiveDefaults(c *AppConfig) {
+	if c.Archive.ActiveYears <= 0 {
+		c.Archive.ActiveYears = 3
+	}
+	if strings.TrimSpace(c.Archive.WindowStart) == "" {
+		c.Archive.WindowStart = "05:00"
+	}
+	if strings.TrimSpace(c.Archive.WindowEnd) == "" {
+		c.Archive.WindowEnd = "09:00"
+	}
+	if len(c.Archive.Sources) == 0 {
+		c.Archive.Sources = defaultArchiveSources(c)
+	}
+}
+
+// defaultArchiveSources 在未手写 sources 时，按已启用的监听国家生成。
+// sources 不是路径清单：目录一律取自 storage。
+func defaultArchiveSources(c *AppConfig) []ArchiveSource {
+	var out []ArchiveSource
+	add := func(kind, country string, enabled bool, hasPath bool) {
+		if !enabled || !hasPath {
+			return
+		}
+		cc := strings.ToUpper(country)
+		out = append(out, ArchiveSource{
+			ID:      kind + "-" + strings.ToLower(cc),
+			Kind:    kind,
+			Country: cc,
+		})
+	}
+	nlTax := c.GetStorageTaxBillOriginalDir("NL") != "" || c.GetStorageTaxBillBackupDir("NL") != ""
+	beTax := c.GetStorageTaxBillOriginalDir("BE") != "" || c.GetStorageTaxBillBackupDir("BE") != ""
+	add("tax-bill", "NL", c.Watchers.Pdf.Enabled && c.Watchers.Pdf.NL.Enabled, nlTax)
+	add("tax-bill", "BE", c.Watchers.Pdf.Enabled && c.Watchers.Pdf.BE.Enabled, beTax)
+	add("export", "NL", c.Watchers.Export.Enabled && c.Watchers.Export.NL.Enabled, c.GetStorageExportDir("NL") != "")
+	add("export", "BE", c.Watchers.Export.Enabled && c.Watchers.Export.BE.Enabled, c.GetStorageExportDir("BE") != "")
+	return out
+}
+
+// ArchiveSourceID 返回某类文件在归档目录中的 source id。
+func (c *AppConfig) ArchiveSourceID(kind, country string) string {
+	kind = strings.ToLower(strings.TrimSpace(kind))
+	country = strings.ToUpper(strings.TrimSpace(country))
+	for _, src := range c.ResolveArchiveSources() {
+		if src.Kind == kind && src.Country == country && src.ID != "" {
+			return src.ID
+		}
+	}
+	if kind == "" || country == "" {
+		return ""
+	}
+	return kind + "-" + strings.ToLower(country)
+}
+
+// InitConfig initializes the global configuration from viper
+func InitConfig() error {
+	if err := LoadConfig(); err != nil {
+		return err
+	}
 
 	// 开启文件移动处理
 	// 考虑到：
 	// 1. 文件移动属于文件系统操作，可能在系统繁忙时，文件移动处理会阻塞，因此考虑异步处理
 	// 2. 也就是所有涉及到文件系统中文件修改路径的操作，都应该放入此队列中交由异步队列处理
 	InitFileMover()
-
-	log.Infof("Configuration loaded successfully")
 	return nil
+}
+
+// ResolveArchiveSources 把配置中的 source 解析成实际目录。
+func (c *AppConfig) ResolveArchiveSources() []ArchiveResolvedSource {
+	var out []ArchiveResolvedSource
+	for _, src := range c.Archive.Sources {
+		id := strings.TrimSpace(src.ID)
+		kind := strings.ToLower(strings.TrimSpace(src.Kind))
+		country := strings.ToUpper(strings.TrimSpace(src.Country))
+		if id == "" || country == "" {
+			continue
+		}
+		item := ArchiveResolvedSource{ID: id, Kind: kind, Country: country}
+		switch kind {
+		case "tax-bill":
+			item.OriginalDir = c.GetStorageTaxBillOriginalDir(country)
+			item.BackupDir = c.GetStorageTaxBillBackupDir(country)
+		case "export":
+			item.BackupDir = c.GetStorageExportDir(country)
+		default:
+			continue
+		}
+		if item.OriginalDir == "" && item.BackupDir == "" {
+			continue
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+// ArchiveResolvedSource 已解析路径的归档来源
+type ArchiveResolvedSource struct {
+	ID          string
+	Kind        string
+	Country     string
+	OriginalDir string
+	BackupDir   string
+}
+
+func (s ArchiveResolvedSource) Dirs() []string {
+	var dirs []string
+	if strings.TrimSpace(s.OriginalDir) != "" {
+		dirs = append(dirs, s.OriginalDir)
+	}
+	if strings.TrimSpace(s.BackupDir) != "" && s.BackupDir != s.OriginalDir {
+		dirs = append(dirs, s.BackupDir)
+	}
+	return dirs
 }
 
 // handleFileMover 文件移动处理函数
@@ -406,7 +531,7 @@ func (c *AppConfig) GetLogLevel() string {
 // GetLogDirectory returns the log directory with a default if not set
 func (c *AppConfig) GetLogDirectory() string {
 	if c.Log.Directory == "" {
-		return "out/log/" // Default log directory
+		return "tmp/logs/" // Default log directory
 	}
 	return c.Log.Directory
 }
@@ -414,7 +539,7 @@ func (c *AppConfig) GetLogDirectory() string {
 // GetTempDir returns the temporary directory with a default if not set
 func (c *AppConfig) GetTempDir() string {
 	if c.TempDir == "" {
-		return "out/tmp" // Default temporary directory
+		return "tmp/run" // Default temporary directory
 	}
 	return c.TempDir
 }

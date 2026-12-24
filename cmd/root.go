@@ -58,7 +58,6 @@ For example:`,
 		// 开启税单文件监听
 		StartWatchTaxBillDirWorker()
 
-
 		// start file server
 		web.StartServer()
 	},
@@ -136,13 +135,16 @@ func initLog() {
 	path, _ := os.Executable()
 	_, exec := filepath.Split(path)
 	logFile := exec + ".log"
+	if len(os.Args) > 1 && os.Args[1] == "archive" {
+		logFile = "rattler-archive.log"
+	}
 
 	// Use the config package global initialization function
 	// The actual initialization will happen in InitConfig() in the Run function
 	// This is just to ensure logging is set up early if needed before full config initialization
 	logDir := viper.GetString("log.directory")
 	if logDir == "" {
-		logDir = "out/log/"
+		logDir = "tmp/logs/"
 	}
 	logFilePath := filepath.Join(logDir, logFile)
 

@@ -55,4 +55,15 @@ func registerRoutes(e *echo.Echo) {
 	// Tax bill routes
 	taxBillHandler := handler.NewTaxBillHandler()
 	e.GET("/api/tax-bills/:country/download/:filename", taxBillHandler.DownloadTaxBill)
+
+	// Canonical aliases (legacy paths remain)
+	e.GET("/api/tax-bills/:country/files/:filename", handler.DownloadTaxBillAlias)
+	e.GET("/api/export-files/:country/files/:filename", handler.DownloadExportAlias)
+	e.POST("/api/files/search", handler.SearchFile)
+	e.GET("/api/export-files/:country", handler.ExportListenFiles)
+	e.POST("/api/export-files/:country/resend", handler.ExportFileResend)
+
+	// Archive query / download
+	e.GET("/api/archives", handler.ListArchives)
+	e.GET("/api/archives/:source/:year/:month/download", handler.DownloadArchiveZip)
 }

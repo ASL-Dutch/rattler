@@ -7,10 +7,10 @@ port: 7003 # 服务监听端口
 # 日志配置
 log:
   level: debug # 日志级别: debug, info, warn, error
-  directory: out/log/ # 日志存储目录
+  directory: tmp/logs/ # 日志存储目录
 
 # 临时目录 - 用于存储临时文件
-tmp-dir: out/tmp
+tmp-dir: tmp/run
 
 # 监听任务配置
 watchers:
@@ -33,12 +33,12 @@ watchers:
       min-content-size: 16
     nl:
       enabled: true # 是否启用荷兰(NL)导出文件监听
-      watch-dir: out/watch/export/nl # 荷兰导出文件监听目录
-      backup-dir: out/backup/export/nl # 荷兰导出文件备份目录
+      watch-dir: tmp/data/watch/export/nl # 荷兰导出文件监听目录
+      backup-dir: tmp/data/backup/export/nl # 荷兰导出文件备份目录
     be:
       enabled: true # 是否启用比利时(BE)导出文件监听
-      watch-dir: out/watch/export/be # 比利时导出文件监听目录
-      backup-dir: out/backup/export/be # 比利时导出文件备份目录
+      watch-dir: tmp/data/watch/export/be # 比利时导出文件监听目录
+      backup-dir: tmp/data/backup/export/be # 比利时导出文件备份目录
 
   # PDF(税金单)监听配置 - 监控税金单文件
   pdf:
@@ -51,29 +51,29 @@ watchers:
       min-content-size: 1024 # 最小文件大小（字节）
     nl:
       enabled: true # 是否启用荷兰(NL)税金单监听
-      keep-original: true # 是否在监听目录保留原始文件
-      watch-dir: out/watch/pdf/nl # 荷兰税金单监听目录
-      backup-dir: out/backup/pdf/nl # 荷兰税金单备份目录
+      keep-original: false # 过渡期结束，仅保留备份目录一份
+      watch-dir: tmp/data/watch/pdf/nl # 荷兰税金单监听目录
+      backup-dir: tmp/data/backup/pdf/nl # 荷兰税金单备份目录
     be:
       enabled: true # 是否启用比利时(BE)税金单监听
       keep-original: false # 是否在监听目录保留原始文件
-      watch-dir: out/watch/pdf/be # 比利时税金单监听目录
-      backup-dir: out/backup/pdf/be # 比利时税金单备份目录
+      watch-dir: tmp/data/watch/pdf/be # 比利时税金单监听目录
+      backup-dir: tmp/data/backup/pdf/be # 比利时税金单备份目录
 
 # 存储目录配置 - 用于Web服务访问文件
 storage:
   nl:
-    tax-bill-original: out/watch/pdf/nl # 荷兰税金单原目录（历史平铺，Web 无前缀下载）
-    tax-bill-backup: out/backup/pdf/nl # 荷兰税金单备份根目录（yyyy/mm/，Web 带 yyyyMM_ 前缀下载）
-    export: out/backup/export/nl # 荷兰导出文件存储目录
+    tax-bill-original: tmp/data/watch/pdf/nl # 荷兰税金单原目录（历史平铺，Web 无前缀下载）
+    tax-bill-backup: tmp/data/backup/pdf/nl # 荷兰税金单备份根目录（yyyy/mm/，Web 带 yyyyMM_ 前缀下载）
+    export: tmp/data/backup/export/nl # 荷兰导出文件存储目录
   be:
-    tax-bill-original: out/watch/pdf/be # 比利时税金单原目录
-    tax-bill-backup: out/backup/pdf/be # 比利时税金单备份根目录
-    export: out/backup/export/be # 比利时导出文件存储目录
+    tax-bill-original: tmp/data/watch/pdf/be # 比利时税金单原目录
+    tax-bill-backup: tmp/data/backup/pdf/be # 比利时税金单备份根目录
+    export: tmp/data/backup/export/be # 比利时导出文件存储目录
 
 # 导入XML配置
 import:
-  xml-dir: out/import-20250428 # 导入XML文件存储目录
+  xml-dir: tmp/data/import-20250428 # 导入XML文件存储目录
 
 # 文件移动队列配置
 # 用于异步处理文件移动操作，避免高并发时文件系统操作阻塞主线程
@@ -116,3 +116,15 @@ rabbitmq:
     exchange: softpak.export.topic # 交换机名称
     exchange-type: topic # 交换机类型
     queue: softpak.export # 队列名称前缀
+
+# 历史文件压缩归档（由 rattler archive 进程执行）
+# 归档不另配源目录：税金单扫 storage.*.tax-bill-original + tax-bill-backup；
+# Export 只扫 storage.*.export。watchers 路径只给监听用，必须与 storage 备份路径一致。
+# sources 可省略：省略时按已启用的 pdf/export 国家自动生成。它不是路径清单。
+# 仅当要排除某个来源时才手写 sources，id 保持 tax-bill-nl / export-be 这种形式。
+archive:
+  enabled: true
+  root-dir: tmp/data/archive
+  active-years: 3
+  window-start: "05:00"
+  window-end: "09:00"

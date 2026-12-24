@@ -1,0 +1,66 @@
+# Caddyfile for Tax Document Service (Windows)
+# 同时支持：按日期目录（backup-dir/YYYY/MM/）与不按日期目录（原路径，ASL 历史税金文件）
+# 原路径 = storage.tax-bill / watch-dir，与 config 中 keep-original 及业务路径一致
+{
+	admin off
+}
+
+# NL 税金单：按日期 → backup；不按日期 → 原路径（平铺历史文件）
+nl.tax.local:80, https://nl.tax.local {
+	log {
+		output file C:/RattlerSoftpak/log/caddy/nl-access.log
+		format json
+		level DEBUG
+	}
+
+	@dated_files {
+		path_regexp dated_pattern ^/(20[0-9]{2})(0[1-9]|1[0-2])_(.*)$
+	}
+	handle @dated_files {
+		root * C:/RattlerSoftpak/backup/pdf/nl
+		rewrite * /{http.regexp.dated_pattern.1}/{http.regexp.dated_pattern.2}/{http.regexp.dated_pattern.1}{http.regexp.dated_pattern.2}_{http.regexp.dated_pattern.3}
+		file_server
+	}
+
+	handle {
+		root * C:/SP/cust/NCC/pdf
+		file_server
+	}
+
+	header {
+		-Server
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "same-origin"
+		X-Frame-Options "SAMEORIGIN"
+	}
+}
+
+# BE 税金单：按日期 → backup；不按日期 → 原路径
+be.tax.local:80, https://be.tax.local {
+	log {
+		output file C:/RattlerSoftpak/log/caddy/be-access.log
+		format json
+		level DEBUG
+	}
+
+	@dated_files {
+		path_regexp dated_pattern ^/(20[0-9]{2})(0[1-9]|1[0-2])_(.*)$
+	}
+	handle @dated_files {
+		root * C:/RattlerSoftpak/backup/pdf/be
+		rewrite * /{http.regexp.dated_pattern.1}/{http.regexp.dated_pattern.2}/{http.regexp.dated_pattern.1}{http.regexp.dated_pattern.2}_{http.regexp.dated_pattern.3}
+		file_server
+	}
+
+	handle {
+		root * C:/RattlerSoftpak/interface/taxbill
+		file_server
+	}
+
+	header {
+		-Server
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "same-origin"
+		X-Frame-Options "SAMEORIGIN"
+	}
+}

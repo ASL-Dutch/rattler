@@ -1,347 +1,146 @@
-# Rattler 部署文档（Windows 为主）
+# Rattler 部署文档（Windows + NSSM）
 
-本文档说明在 **Windows** 上部署 Rattler 及配套的 Caddy 税金单静态文件服务的步骤，包括：安装与配置、使用 NSSM 注册为系统服务、服务管理命令，以及使用 Caddy 将税金单目录发布为静态文件供外部访问下载。
-
----
-
-## 一、环境与准备
-
-### 1.1 所需环境
-
-- **操作系统**：Windows 10/11 或 Windows Server（64 位）
-- **Rattler**：已编译的 `rattler.exe`（见 [README.md](README.md) 构建说明）
-- **配置文件**：YAML 格式，如 `config.yaml` 或 `.rattler.yaml`
-- **RabbitMQ**：已安装并可访问，连接信息填入配置文件
-
-### 1.2 目录建议（示例）
-
-可按实际环境调整路径，以下为常见示例：
-
-| 用途               | 示例路径                                           |
-| ------------------ | -------------------------------------------------- |
-| Rattler 程序与配置 | `C:\Rattler\`                                      |
-| NSSM               | `C:\Rattler\nssm.exe`（建议与 rattler.exe 同目录） |
-| 日志               | `C:\RattlerTmp\log\` 或 `C:\Rattler\log\`          |
-| 临时目录           | `C:\RattlerTmp\tmp\`                               |
-| 税金单备份（NL）   | `C:\RattlerSoftpak\backup\pdf\nl` 或与业务一致     |
-| 税金单备份（BE）   | `C:\RattlerSoftpak\backup\pdf\be`                  |
-| Caddy 日志         | `C:\RattlerSoftpak\log\caddy\`                     |
-
-**Rattler 部署主目录建议结构**（以 `C:\Rattler\` 为例）：
-
-- `rattler.exe`：Rattler 可执行文件
-- `config.yaml`（或 `.rattler.yaml`）：配置文件
-- `nssm.exe`：NSSM 工具（建议与 rattler.exe 同目录，便于安装/管理 Windows 服务）
+主服务与归档服务都要用 NSSM 装成 Windows 服务。配置项含义见 [README.md](README.md)。
 
 ---
 
-## 二、Rattler 配置与运行
+## 1. 准备
 
-### 2.1 配置文件
+- Windows 10/11 或 Windows Server 64 位
+- RabbitMQ 已可用，账号有对应交换机和队列权限
+- 本机执行 `make pack`，得到 `deploy/`（或 `tmp/out/rattler-deploy-windows-amd64.zip`）
 
-在 Rattler 程序目录或指定路径放置 YAML 配置，例如 `C:\Rattler\config.yaml`。Windows 下注意：
+`deploy/` 内含：`rattler.exe`、`nssm.exe`、`config.yaml` 模板、现场配置（若打包机上有）、`README.md`、本文件。
 
-- 路径使用反斜杠时建议加引号，或使用正斜杠：`C:/RattlerTmp/log/`
-- RabbitMQ 密码含特殊字符时，`url` 用单引号包裹
+把这些文件放到例如 `C:\Rattler\`。`nssm.exe` 与 `rattler.exe` 放同一目录即可，不必加入 PATH。
 
-示例片段（仅作参考，完整参数见 [README.md](README.md)）：
+现场目录示例：
 
-```yaml
-port: 7003
-log:
-  level: info
-  directory: C:/RattlerTmp/log/
-tmp-dir: C:/RattlerTmp/tmp
-watchers:
-  watch-subdirs: false
-  export:
-    enabled: true
-    nl:
-      enabled: true
-      watch-dir: C:/SP/cust/NCC/InterfaceOut
-      backup-dir: C:/RattlerSoftpak/backup/nl
-    be:
-      enabled: true
-      watch-dir: C:/RattlerSoftpak/interface/export/be
-      backup-dir: C:/RattlerSoftpak/backup/be
-  pdf:
-    enabled: true
-    nl:
-      enabled: true
-      keep-original: true
-      watch-dir: C:/SP/cust/NCC/pdf
-      backup-dir: C:/RattlerSoftpak/backup/pdf/nl
-    be:
-      enabled: true
-      keep-original: false
-      watch-dir: C:/RattlerSoftpak/interface/taxbill
-      backup-dir: C:/RattlerSoftpak/backup/pdf/be
-storage:
-  nl:
-    tax-bill: C:/SP/cust/NCC/pdf
-    export: C:/RattlerSoftpak/backup/nl
-  be:
-    tax-bill: C:/RattlerSoftpak/interface/taxbill
-    export: C:/RattlerSoftpak/backup/be
-import:
-  xml-dir: C:/SP/cust/NCC/InterfaceIn
-file-mover:
-  enabled: true
-  queue-size: 500
-  worker-count: 2
-rabbitmq:
-  url: "amqp://user:password@host:5672"
-  # ... 其余见 README
-```
+| 用途 | 示例 |
+| ---- | ---- |
+| 程序与配置 | `C:\Rattler\` |
+| 日志 / 临时 | `C:\RattlerTmp\log\`、`C:\RattlerTmp\tmp\` |
+| 税金单备份 | 与 `watchers.pdf.*.backup-dir`、`storage.*.tax-bill-backup` 一致 |
+| 归档 zip 根目录 | `C:\RattlerArchive`（独立目录，不要放进备份目录内部） |
 
-### 2.2 前台测试运行
+先建好日志、临时、监听、备份、import、归档根目录。
 
-在 PowerShell 或 CMD 中进入 Rattler 所在目录，执行：
+---
+
+## 2. 配置
+
+用现场配置覆盖 `C:\Rattler\config.yaml`。注意：
+
+- 路径含 `\` 时给值加引号，或改用 `/`
+- `storage.*.tax-bill-original` 与 `tax-bill-backup` 必须分开，且 backup 与监听备份目录一致
+- `storage.*.export` 必须与 `watchers.export.*.backup-dir` 一致
+- `keep-original: false`
+- `archive.enabled: true`，`archive.root-dir` 指向独立归档目录
+- **归档不另配源目录。** 扫描路径只取自 `storage`，不取自 `watchers` 里的目录
+- **不必写 `archive.sources`**。省略后按已启用的 NL/BE 监听自动生成。只有要排除某个来源时才手写，且不要把磁盘路径写进 `sources`
+
+前台试跑：
 
 ```cmd
 cd C:\Rattler
-rattler.exe --config config.yaml
+rattler.exe --config C:\Rattler\config.yaml
 ```
 
-确认无报错、能连上 RabbitMQ、监听目录与端口正常后，再按下一节安装为服务。
+确认能连 RabbitMQ、监听目录和端口正常后，再装服务。试跑时先停掉，避免和即将安装的服务抢端口。
 
 ---
 
-## 三、使用 NSSM 将 Rattler 部署为 Windows 服务
+## 3. 用 NSSM 安装主服务
 
-### 3.1 安装 NSSM
+以下命令均需**管理员** CMD 或 PowerShell。
 
-1. **下载**
-   - 打开 NSSM 官网下载页：[https://nssm.cc/download](https://nssm.cc/download)。
-   - 下载与系统架构匹配的压缩包（64 位系统选 `win64` 目录下的版本；推荐使用 **pre-release build 2.24-101** 或更新版本，以避免 Windows 10 及以上系统上服务启动失败，详见官网说明）。
-
-2. **解压并放置**
-   - 解压下载的 zip，将 **win64** 目录下的 `nssm.exe` **复制到 Rattler 部署主目录**（如 `C:\Rattler\`），与 `rattler.exe`、`config.yaml` 等同目录存放，便于统一管理与备份。
-   - 无需将 NSSM 加入系统 PATH；在部署主目录下以管理员身份打开 CMD/PowerShell 后，直接使用 `.\nssm.exe` 或 `nssm`（若已将该目录加入用户 PATH）执行命令即可。
-
-### 3.2 安装 Rattler 服务（命令行）
-
-**请以管理员身份**打开 CMD 或 PowerShell，并进入 Rattler 部署主目录（即放有 `rattler.exe` 和 `nssm.exe` 的目录）：
+### 3.1 安装
 
 ```cmd
 cd C:\Rattler
-```
-
-**安装服务：**（若 `nssm.exe` 在本目录，使用 `.\nssm.exe`；若已加入 PATH 可直接写 `nssm`）
-
-```cmd
 .\nssm.exe install RattlerService "C:\Rattler\rattler.exe" --config "C:\Rattler\config.yaml"
+.\nssm.exe set RattlerService AppDirectory "C:\Rattler"
+.\nssm.exe start RattlerService
 ```
 
-说明：
+- `RattlerService`：服务名，可自拟；升级时沿用现场已有名称
+- 第一个路径：`rattler.exe` 完整路径
+- `--config`：配置文件完整路径
 
-- `RattlerService`：服务名称，可自拟。
-- 第一个参数：`rattler.exe` 的**完整路径**。
-- `--config "C:\Rattler\config.yaml"`：Rattler 使用的配置文件**完整路径**（必须与程序中 `--config` 一致）。
+也可用 GUI：`.\nssm.exe install RattlerService`，在 Application 中填写 Path、Startup directory、Arguments（`--config "C:\Rattler\config.yaml"`）。
 
-若 Rattler 工作目录需固定在 `C:\Rattler`（便于相对路径、日志等），可再设置：
+### 3.2 常用命令
 
-```cmd
-nssm set RattlerService AppDirectory "C:\Rattler"
-```
+| 操作 | 命令 |
+| ---- | ---- |
+| 启动 | `.\nssm.exe start RattlerService` |
+| 停止 | `.\nssm.exe stop RattlerService` |
+| 重启 | `.\nssm.exe restart RattlerService` |
+| 状态 | `.\nssm.exe status RattlerService` |
+| 修改 | `.\nssm.exe edit RattlerService` |
+| 删除 | `.\nssm.exe remove RattlerService confirm` |
 
-### 3.3 NSSM 服务管理命令
-
-以下命令均需在**管理员** CMD/PowerShell 中执行。若 `nssm.exe` 在 Rattler 部署主目录（如 `C:\Rattler`），请先 `cd C:\Rattler`，再使用 `.\nssm.exe`；若已加入 PATH 可直接使用 `nssm`。
-
-| 操作               | 命令                                 |
-| ------------------ | ------------------------------------ |
-| 启动服务           | `nssm start RattlerService`          |
-| 停止服务           | `nssm stop RattlerService`           |
-| 重启服务           | `nssm restart RattlerService`        |
-| 查看状态           | `nssm status RattlerService`         |
-| 删除服务（需确认） | `nssm remove RattlerService confirm` |
-
-也可使用 Windows 自带命令：
-
-```cmd
-net start RattlerService
-net stop RattlerService
-sc query RattlerService
-```
-
-### 3.4 使用 NSSM GUI 安装/修改服务
-
-1. 以管理员身份打开 CMD/PowerShell，进入 Rattler 部署主目录（如 `cd C:\Rattler`），执行：`.\nssm.exe install RattlerService`（新建服务）或 `.\nssm.exe edit RattlerService`（修改已有服务）。
-2. **Application** 标签：
-   - **Path**：选择 `rattler.exe`。
-   - **Startup directory**：设为 Rattler 程序目录，如 `C:\Rattler`。
-   - **Arguments**：填写 `--config "C:\Rattler\config.yaml"`（路径与真实配置一致）。
-3. 如需将标准输出/错误写入文件，可在 **I/O** 中设置。
-4. 确认后安装或保存，再在服务管理器中启动/停止。
-
-### 3.5 开机自启
-
-NSSM 安装的服务默认启动类型为「自动」，可在「服务」中确认：
-
-- `services.msc` → 找到 `RattlerService` → 属性 → 启动类型：自动。
+也可用 `net start` / `net stop` / `sc query`。开机自启：NSSM 默认自动，可在 `services.msc` 中确认。
 
 ---
 
-## 四、使用 Caddy 将税金单目录部署为静态文件服务
+## 4. 用 NSSM 安装归档服务
 
-Rattler 自带 HTTP 接口可下载税金单；若需要**固定 URL、域名或外网访问**，可将税金单所在目录用 **Caddy** 以静态站点方式对外提供，由 Caddy 直接读文件，减轻 Rattler 压力。
+归档必须另装一个服务，避免打 zip 占用主进程。主服务和归档服务必须使用**同一份** `config.yaml`。
 
-### 4.1 税金单目录与双根逻辑（按日期 + 不按日期）
+归档如何执行：
 
-**业务背景（ASL 等）**：存在大量历史税金文件在**原路径**（平铺目录），无法一次性全部迁移到按年月的备份路径。因此 Caddy 需**同时支持**两种访问方式：
+1. `RattlerArchive` 常驻。窗口外（默认 09:00–次日 05:00）不搬文件。
+2. 进入 05:00–09:00 后，先只读盘点并写 `rattler-archive.log`，再开始搬文件。
+3. 税金单扫 `storage` 原目录+备份目录；Export 只扫 `storage.*.export`。不要在 `archive` 下另配源目录。
+4. 同一文件两处都有时只打一份进 zip。是否超期只看 mtime，默认保留近 3 个自然年。
+5. 按 mtime 年月生成 `<root-dir>/<source>/<YYYY>/<YYYY-MM>.zip`。先移到 `.staging`，写入 zip 并校验，通过后才删散文件。
+6. 到 09:00 时做完当前月就停，剩余文件次日清晨继续。
+7. 归档后不能再按单文件下载，查验走 `/api/archives` 整包下载。
 
-| 访问方式     | URL 示例          | 文件实际位置                        |
-| ------------ | ----------------- | ----------------------------------- |
-| **按日期**   | `/202505_xxx.pdf` | `backup-dir/2025/05/202505_xxx.pdf` |
-| **不按日期** | `/old_file.pdf`   | 原路径根目录下的 `old_file.pdf`     |
-
-- **按日期根**：对应 config 中 `watchers.pdf.*.backup-dir`，Rattler 将新税单按 `YYYY/MM/YYYYMM_xxx.pdf` 归档到此。
-- **不按日期根（原路径）**：对应 config 中 `storage.*.tax-bill` 或 `watchers.pdf.*.watch-dir`，历史平铺文件及（当 `keep-original: true` 时）新文件均在此目录。
-
-**keep-original 与 Caddy 原路径**（config 中 `watchers.pdf.nl/be.keep-original`）：
-
-- `keep-original: true`：新税单在监听目录**保留原文件**，并复制到 backup-dir。原路径（watch-dir / storage.tax-bill）既有历史文件也有新文件，适合作为 Caddy 的「不按日期」根目录。
-- `keep-original: false`：新税单**移动**到 backup-dir，原路径仅剩历史文件。若将原路径配置为 Caddy 默认根，则历史文件仍可通过「不按日期」URL 访问，新文件通过「按日期」URL 在 backup 下访问。
-
-配置 Caddy 时，**默认根**应填 config 中对外提供税金单的**原路径**（即 `storage.*.tax-bill`，通常与 watch-dir 一致或为业务指定目录），**按日期**请求仍从 backup-dir 提供。
-
-### 4.2 安装 Caddy（Windows）
-
-1. **下载**
-   - 打开 Caddy 官方 GitHub Releases：[https://github.com/caddyserver/caddy/releases](https://github.com/caddyserver/caddy/releases)。
-   - 选择**最新稳定版本**（页面中标记为 **Latest** 的 release，如 v2.10.2），下载 Windows 64 位对应资产（如 `caddy_2.10.2_windows_amd64.zip`）。
-2. **解压并放置**
-   - 解压后将 `caddy.exe` 放到固定目录（如 `C:\Caddy\` 或与 Caddyfile 同目录），可按需加入系统 PATH 便于命令行调用。
-
-### 4.3 Caddyfile 示例（Windows 路径，双根）
-
-项目内 **Caddyfile-win** 已实现「按日期 + 不按日期」双根，路径需按本机 config 中 `storage.*.tax-bill`、`watchers.pdf.*.backup-dir` 等修改。
-
-下面示例中：
-
-- **按日期根**：NL/BE 均为 `C:/RattlerSoftpak/backup/pdf/nl`、`be`（backup-dir）。
-- **不按日期根（原路径）**：NL 为 `C:/SP/cust/NCC/pdf`，BE 为 `C:/RattlerSoftpak/interface/taxbill`，与 config 中 `storage.tax-bill` / watch-dir 对应，供历史平铺文件及（当 keep-original 为 true 时）新文件访问。
-
-```caddyfile
-{
-	admin off
-}
-
-# NL：按日期 → backup；不按日期 → 原路径
-nl.tax.local:80 {
-	log {
-		output file C:/RattlerSoftpak/log/caddy/nl-access.log
-		format json
-		level INFO
-	}
-	@dated_files {
-		path_regexp dated_pattern ^/(20[0-9]{2})(0[1-9]|1[0-2])_(.*)$
-	}
-	handle @dated_files {
-		root * C:/RattlerSoftpak/backup/pdf/nl
-		rewrite * /{http.regexp.dated_pattern.1}/{http.regexp.dated_pattern.2}/{http.regexp.dated_pattern.1}{http.regexp.dated_pattern.2}_{http.regexp.dated_pattern.3}
-		file_server
-	}
-	handle {
-		root * C:/SP/cust/NCC/pdf
-		file_server
-	}
-	header -Server
-}
-
-# BE：按日期 → backup；不按日期 → 原路径
-be.tax.local:80 {
-	log {
-		output file C:/RattlerSoftpak/log/caddy/be-access.log
-		format json
-		level INFO
-	}
-	@dated_files {
-		path_regexp dated_pattern ^/(20[0-9]{2})(0[1-9]|1[0-2])_(.*)$
-	}
-	handle @dated_files {
-		root * C:/RattlerSoftpak/backup/pdf/be
-		rewrite * /{http.regexp.dated_pattern.1}/{http.regexp.dated_pattern.2}/{http.regexp.dated_pattern.1}{http.regexp.dated_pattern.2}_{http.regexp.dated_pattern.3}
-		file_server
-	}
-	handle {
-		root * C:/RattlerSoftpak/interface/taxbill
-		file_server
-	}
-	header -Server
-}
-```
-
-说明：
-
-- 域名/端口：在本机 hosts 或内网 DNS 将 `nl.tax.local`、`be.tax.local` 指到本机，或改用 `:8080` 等端口。
-- **按日期**：`/202505_xxx.pdf` 在对应站点的 backup 根下查找 `2025/05/202505_xxx.pdf`。
-- **不按日期**：`/任意文件名.pdf` 在对应站点的**原路径根**下直接查找，与 config 中 `storage.*.tax-bill` 一致，便于 ASL 历史文件访问。
-
-### 4.4 运行 Caddy
-
-前台测试：
+现场注意：`storage` 必须与监听备份路径一致；不要改 `.staging`；`archive.root-dir` 不要放进业务备份目录。
 
 ```cmd
-cd C:\Caddy
-caddy run --config Caddyfile
+cd C:\Rattler
+.\nssm.exe install RattlerArchive "C:\Rattler\rattler.exe" archive --config "C:\Rattler\config.yaml"
+.\nssm.exe set RattlerArchive AppDirectory "C:\Rattler"
+.\nssm.exe start RattlerArchive
 ```
 
-或使用项目中的 **Caddyfile-win**（先修改其中路径）：
+Arguments 必须是：`archive --config "C:\Rattler\config.yaml"`。
 
-```cmd
-caddy run --config "C:\Rattler\Caddyfile-win"
-```
+归档日志：`{log.directory}\rattler-archive.log`。只在 `05:00`–`09:00` 搬文件。窗口外进程仍在，但不会归档。
 
-确认能访问 `http://nl.tax.local/YYYYMM_xxx.pdf` 等后再部署为服务。
-
-### 4.5 将 Caddy 安装为 Windows 服务（NSSM）
-
-与 Rattler 类似，用 NSSM 将 Caddy 注册为服务，便于开机自启和统一管理：
-
-```cmd
-nssm install CaddyTax "C:\Caddy\caddy.exe" run --config "C:\Caddy\Caddyfile"
-nssm set CaddyTax AppDirectory "C:\Caddy"
-nssm start CaddyTax
-```
-
-管理命令：
-
-| 操作     | 命令                           |
-| -------- | ------------------------------ |
-| 启动     | `nssm start CaddyTax`          |
-| 停止     | `nssm stop CaddyTax`           |
-| 重启     | `nssm restart CaddyTax`        |
-| 删除服务 | `nssm remove CaddyTax confirm` |
+管理命令与主服务相同，把服务名换成 `RattlerArchive`。
 
 ---
 
-## 五、部署顺序与检查清单
+## 5. 升级
 
-1. 安装并配置 RabbitMQ，确认 Rattler 所用账号有对应队列与交换机权限。
-2. 创建 Rattler 所需目录（日志、临时、监听、备份、import 等）。
-3. 编写并放置 `config.yaml`，用 `rattler.exe --config config.yaml` 前台测试。
-4. 使用 NSSM 安装 Rattler 服务并启动，确认服务状态与日志。
-5. （可选）按实际目录修改 Caddyfile，测试 Caddy 静态访问税金单。
-6. （可选）使用 NSSM 将 Caddy 安装为服务并设置开机自启。
+1. `.\nssm.exe stop RattlerService` 与 `.\nssm.exe stop RattlerArchive`
+2. 替换 `rattler.exe`（配置文件按需更新，保留现场路径和账号）
+3. 再启动两个服务
+4. 看主服务日志和 `rattler-archive.log`
 
 ---
 
-## 六、常见问题
+## 6. 检查清单
 
-- **Rattler 服务启动失败**
-  - 检查 `rattler.exe` 与配置文件路径是否正确、配置文件 YAML 格式是否合法。
-  - 在 NSSM 中查看「标准输出/标准错误」或 Rattler 日志目录下的日志。
+1. RabbitMQ 可连，队列权限正确
+2. 目录已创建；`storage` 原目录/备份目录分离，且与监听备份路径一致；`keep-original: false`；`archive.root-dir` 独立
+3. 前台试跑通过
+4. `RattlerService` 为 Running，HTTP 下载可用
+5. `RattlerArchive` 为 Running
+6. 窗口内 `rattler-archive.log` 有盘点或归档记录
 
-- **无法连接 RabbitMQ**
-  - 检查 `rabbitmq.url`、防火墙、RabbitMQ 服务是否运行；密码含特殊字符时是否用引号包裹并正确转义。
+---
 
-- **Caddy 访问 404**
-  - **按日期**请求：确认按日期 handle 的 `root *` 指向 backup-dir，且存在 `YYYY/MM/YYYYMM_xxx.pdf`；URL 为 `YYYYMM_` 前缀。
-  - **不按日期**请求：确认默认 handle 的 `root *` 指向原路径（与 config `storage.*.tax-bill` 一致），且该目录下存在对应文件名；NL/BE 域名或端口解析到本机。
+## 7. 常见问题
 
-- **NSSM 命令找不到**
-  - 建议将 `nssm.exe` 放在 Rattler 部署主目录（如 `C:\Rattler\`），在该目录下以管理员身份打开 CMD/PowerShell，使用 `.\nssm.exe` 执行；或使用 `nssm.exe` 的完整路径（如 `C:\Rattler\nssm.exe`）。
+- **服务起不来**：核对 exe、config 完整路径；看 NSSM I/O 或 `log.directory`
+- **连不上 RabbitMQ**：核对 `rabbitmq.url`、防火墙；密码含特殊字符时用单引号
+- **税金单 404**：用原始文件名；核对 original/backup 目录。正文若提示 zip 路径，到 `/api/archives` 下整包
+- **归档不搬文件**：是否在窗口内、`archive.enabled` 是否为 true、监听国家是否启用；并核对 `storage` 是否指向真实备份目录（归档不读 `watchers` 路径）。看 `rattler-archive.log`
+- **找不到 nssm**：在 `C:\Rattler` 下用 `.\nssm.exe`
 
-更多配置项说明见 [README.md](README.md)。
+Caddy 已下线。旧说明见 [docs/history/caddy/](docs/history/caddy/README.md)。

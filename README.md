@@ -1,435 +1,220 @@
 # Rattler
 
-Rattler 是与 SoftPak 报关软件协同工作的中间件，负责**报关文档的发送与接收**。通过监听本地目录中的 Export 文件、税金单（PDF）文件，将内容经 RabbitMQ 消息队列发送；同时消费 Import 报关文档消息，将 XML 写入指定目录。内置 HTTP 服务提供 Export XML 与税金单的 API 下载；税金单目录也可通过 Caddy 部署为静态文件服务供外部访问。
+Rattler 是 SoftPak 报关中间件：监听 Export XML 与税金单 PDF，经 RabbitMQ 收发；提供 HTTP 下载。超期历史文件由独立进程 `rattler archive` 打成月度 zip。Caddy 已下线，下载走 rattler HTTP。
+
+Windows 生产部署见 [DEPLOY.md](DEPLOY.md)。
 
 ---
 
-## 一、工程介绍
+## 1. 功能
 
-- **项目名称**：Rattler
-- **技术栈**：Go 1.23+、Echo、Viper、RabbitMQ、fsnotify
-- **运行方式**：单进程，同时启动 HTTP 服务、消息队列消费者、文件监听器
+| 功能 | 说明 |
+| ---- | ---- |
+| Export 发送 | 监听 NL/BE 的 Export XML，文件写稳后发到导出队列，并备份 |
+| Import 接收 | 消费导入队列，把 XML 写到 `import.xml-dir` 供 SoftPak 读取 |
+| 税金单 | 监听 PDF，备份到 `backup-dir/YYYY/MM/`（文件名可带 `yyyyMM_` 前缀） |
+| 下载 / 搜索 | HTTP 按文件名取税金单、Export；可搜索 |
+| 历史归档 | `rattler archive` 在窗口内把超期文件打成 zip，并提供按年月查询与整包下载 |
 
-### 主要能力
-
-| 能力                     | 说明                                                                            |
-| ------------------------ | ------------------------------------------------------------------------------- |
-| **Export 发送**          | 监听 NL/BE 申报国家的 Export XML 目录，文件就绪后读取并发送到 RabbitMQ 导出队列 |
-| **Import 接收**          | 消费 RabbitMQ 导入队列，将报关 XML 写入配置的 `import.xml-dir`                  |
-| **税金单处理**           | 监听 NL/BE 税金单 PDF 目录，按日期归档到备份目录（可选保留原文件）              |
-| **文件下载 API**         | 提供税金单 PDF、Export XML 的 HTTP 下载接口                                     |
-| **静态文件服务（可选）** | 配合 Caddy 将税金单备份目录发布为静态站点，供外网按 URL 下载                    |
+税金单仅文件名含 `DI-18` 的会解析并发布 MQ；其余仍备份。
 
 ---
 
-## 二、业务流程与设计特点
+## 2. 工程结构
 
-### 2.1 整体数据流
-
+```text
+cmd/                 CLI：主服务、archive、rabbitmq
+internal/            业务代码
+  archive/           归档扫描、打 zip、窗口循环
+  config/            YAML 加载
+  web/               HTTP 与 handler
+  swagger/           Swagger 生成物（make swagger）
+docs/                工程文档（设计、历史 Caddy）
+config.yaml          本地示例配置
+config-test.yaml     测试环境（本机，不入库）
+config-win-*.yaml    Windows 现场配置（本机，不入库）
+tmp/                 本地过程数据与编译产物，不入库
+deploy/              make pack 生成的部署物料，不入库
+Makefile             编译、打包、生成 Swagger
+DEPLOY.md            Windows + NSSM 部署
 ```
-                    ┌─────────────────────────────────────────────────────────┐
-                    │                      Rattler                             │
-  SoftPak           │  ┌─────────────┐    ┌──────────────┐    ┌─────────────┐  │          外部系统
-  写文件到本地  ────►│  │ 文件监听     │───►│ 事件队列     │───►│ 文件处理器   │───► RabbitMQ
-                    │  │ (FSWatcher)  │    │ (FIFO 单消费者)│   │ (读→发/备份) │  │
-                    │  └─────────────┘    └──────────────┘    └─────────────┘  │
-                    │         ▲                    │                            │
-                    │         │                    ▼                            │
-                    │  ┌──────┴──────┐     ┌──────────────┐                     │
-                    │  │ HTTP 服务   │     │ RabbitMQ     │◄───────────────────┘
-                    │  │ (下载 API)  │     │ 消费者       │     Import XML 消息
-                    │  └─────────────┘     └──────┬───────┘
-                    │                            │ 写 XML 到 import 目录
-                    └────────────────────────────┼─────────────────────────────┘
-                                                 ▼
-                                           本地 import 目录
-                                           (SoftPak 读取)
-```
-
-### 2.2 文件监听与处理：两步解耦
-
-为避免并发创建文件时遗漏事件，并保证同一报关单多文件按创建顺序处理，采用 **「先入队，再按序消费」** 的架构：
-
-```
-┌─────────────────┐     ┌──────────────────────┐     ┌─────────────────┐
-│  FSWatcher      │     │  统一事件队列         │     │  FileProcessor  │
-│  监听目录       │ ──► │  EventChannel        │ ──► │  单消费者       │
-│  仅入队，不处理 │     │  (1000+500 缓冲)      │     │  等稳定→业务处理 │
-└─────────────────┘     └──────────────────────┘     └─────────────────┘
-```
-
-1. **第一步：文件创建监听 → 入队**
-   - 仅监听目标目录下的**创建**事件（可配置是否递归子目录，默认不递归）。
-   - 做文件类型、模式校验后，将事件**阻塞写入**统一事件通道，不在此做「等文件可读」或业务逻辑，保证不丢事件。
-
-2. **第二步：按序消费队列**
-   - 单消费者从队列 **FIFO** 取事件。
-   - 对每条事件**同步**执行：**监听层就绪检测**（`file-readiness`：连续多次大小一致且可打开）→ 业务处理（读文件、发 MQ、提交备份等）。
-   - 同一报关单的多个文件按入队顺序依次处理，等价于按创建顺序。
-
-3. **第三步：业务层二次校验（Export XML / 税金单解析）**
-   - Export XML：`xml-readiness` 再次等待大小稳定，并用 `isWellFormedXML` 校验结构完整后再发 MQ。
-   - 税金单（可选）：`tax-info-publish` 再次等待并解析 PDF 底部 `Mededelingen`，成功后发 MQ。
-
-### 2.3 Export XML 与税金单处理时序
-
-以下时序图描述 **NL/BE 各自独立** 的 `FSWatcher` + `FileProcessor` 实例；仅展示 Create 事件触发的写文件 → 处理主路径。
-
-#### 2.3.1 Export XML
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant SP as SoftPak
-    participant Dir as watch-dir<br/>(export XML)
-    participant FS as FSWatcher
-    participant Q as EventChannel<br/>(FIFO)
-    participant FP as FileProcessor
-    participant H as handleExportXmlCreateEvent
-    participant S as SendExportXml
-    participant MQ as RabbitMQ<br/>(export 队列)
-    participant FM as file-mover 队列
-
-    SP->>Dir: 创建 *.xml
-    Dir-->>FS: fsnotify Create
-    FS->>FS: 匹配后缀 / 模式
-    FS->>Q: FileEvent 入队（仅入队，不读文件）
-
-    Q->>FP: 取出事件（单消费者）
-    loop watchers.file-readiness
-        FP->>Dir: Stat / Open 轮询
-        Note over FP,Dir: 达到 min 大小且<br/>连续 N 次大小相同
-    end
-    alt 未就绪
-        FP-->>FP: 记录 warn，跳过该文件
-    else 已就绪
-        FP->>H: Handler(filename, country)
-        H->>S: SendExportXml
-        loop watchers.export.xml-readiness
-            S->>Dir: ReadFile + 大小稳定检测
-            S->>S: isWellFormedXML
-        end
-        alt XML 不稳定或结构不完整
-            S-->>S: 记录 error，不发送 MQ
-        else 读取成功
-            S->>S: AdvancedCompressXML
-            S->>FM: PublishFileMover（异步备份）
-            S->>MQ: publishMessageToMQ(JSON)
-        end
-    end
-```
-
-#### 2.3.2 税金单（PDF）
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant SP as SoftPak
-    participant Dir as watch-dir<br/>(tax PDF)
-    participant FS as FSWatcher
-    participant Q as EventChannel<br/>(FIFO)
-    participant FP as FileProcessor
-    participant H as handleTaxBillCreateEvent
-    participant P as SendTaxBillInfoToExportMQ
-    participant U as ParseTaxPdfMededelingen
-    participant MQ as RabbitMQ<br/>(export 队列)
-    participant TB as TaxBillService
-    participant FM as file-mover 队列
-
-    SP->>Dir: 创建 *.pdf
-    Dir-->>FS: fsnotify Create
-    FS->>FS: 匹配 PDF 模式
-    FS->>Q: FileEvent 入队
-
-    Q->>FP: 取出事件
-    loop watchers.file-readiness
-        FP->>Dir: Stat / Open 轮询
-        Note over FP,Dir: min 默认 1024B<br/>连续 N 次大小相同
-    end
-    alt 未就绪
-        FP-->>FP: 记录 warn，跳过
-    else 已就绪
-        FP->>H: Handler(filename, country)
-        opt tax-info-publish.enabled
-            H->>P: SendTaxBillInfoToExportMQ
-            loop watchers.pdf.tax-info-publish
-                P->>Dir: Stat 大小稳定
-                P->>U: ParseTaxPdfMededelingen
-            end
-            alt 解析失败
-                P-->>H: 返回 error（不备份）
-                H-->>H: 记录 error
-            else 解析成功
-                P->>MQ: publishMessageToMQ<br/>(type=TAX_BILL_INFO)
-            end
-        end
-        H->>TB: MoveTaxBillToBackup
-        TB->>FM: PublishFileMover<br/>(YYYY/MM 归档，可选 keep-original 复制)
-    end
-```
-
-**说明**
-
-| 阶段 | 配置项 | 作用 |
-| ---- | ------ | ---- |
-| 监听层就绪 | `watchers.file-readiness` | 入队后、进业务前：防半文件 |
-| Export 读取 | `watchers.export.xml-readiness` | 二次稳定 + XML 结构校验 |
-| 税金单解析 | `watchers.pdf.tax-info-publish` | 二次稳定 + PDF `Mededelingen` 解析后发 MQ |
-| 文件归档 | `file-mover` | Export / 税金单备份均为异步移动，不阻塞监听消费 |
-
-### 2.4 其他设计要点
-
-- **文件移动异步化**：所有「移动/复制」操作通过 `file-mover` 队列异步执行，避免高并发时阻塞主流程。
-- **税金单按日期归档**：备份路径为 `backup-dir/YYYY/MM/`，文件名可带 `YYYYMM_` 前缀，便于 Caddy 按日期路径提供静态访问。
-- **配置与代码解耦**：通过 Viper 统一加载 YAML，配置结构在 `internal/config` 中定义，便于扩展与文档化。
 
 ---
 
-## 三、系统功能
+## 3. 配置
 
-### 3.1 监听与发送（Export）
+默认读 `.rattler.yaml`，也可用 `--config` 指定。本地示例见 `config.yaml`。
 
-- 监听 NL/BE 的 Export XML 监听目录（`watchers.export.nl/be.watch-dir`）。
-- 流程见 [2.3.1 Export XML 时序](#231-export-xml)：监听层 `file-readiness` → `readStableXMLContent` → 压缩 → 发 MQ → 异步备份。
-- 发送到 RabbitMQ 导出交换机/队列（`rabbitmq.export`）。
+### 3.1 常用段
 
-### 3.2 接收与落盘（Import）
+| 段 | 作用 |
+| -- | ---- |
+| `port` | HTTP 端口，默认 7003 |
+| `log.directory` | 主服务日志目录；归档日志为同目录 `rattler-archive.log` |
+| `tmp-dir` | 临时目录 |
+| `watchers.export.*` | Export 监听目录与备份目录 |
+| `watchers.pdf.*` | 税金单监听、备份；`keep-original` 现应设为 `false` |
+| `storage.*.tax-bill-original` | 税金单原目录（平铺历史文件） |
+| `storage.*.tax-bill-backup` | 税金单备份根目录，须与 `watchers.pdf.*.backup-dir` 一致 |
+| `storage.*.export` | Export 备份目录，下载与归档都用它 |
+| `import.xml-dir` | Import XML 落盘 |
+| `rabbitmq` | 连接与队列。密码含特殊字符时，整段 `url` 用单引号 |
+| `archive` | 归档开关、根目录、活跃年数、时间窗口 |
 
-- 消费 RabbitMQ 导入队列（`rabbitmq.import`）。
-- 将消息体中的报关 XML 写入 `import.xml-dir`，供 SoftPak 读取。
+`storage` 给 Web 下载和归档用，`watchers` 给监听用。税金单原目录、备份目录必须分开配。
 
-### 3.3 税金单（PDF）监听与归档
+### 3.2 归档目录从哪里来
 
-- 监听 NL/BE 税金单 PDF 目录（`watchers.pdf.nl/be.watch-dir`）。
-- 流程见 [2.3.2 税金单（PDF）时序](#232-税金单pdf)：监听层就绪 →（可选）解析发 MQ → 异步归档。
-- 通过 `file-mover` 队列移动到备份目录 `backup-dir/YYYY/MM/`，文件名可带 `YYYYMM_` 前缀。
-- 可配置 `keep-original: true` 在监听目录保留原文件（即复制一份到备份）。
-- **解析范围**：仅文件名包含 `DI-18` 的 PDF 会解析 `Mededelingen` 并发布 MQ；其余 PDF 仍执行备份，不解析内容。
+**归档不单独配置原始目录或备份目录。** `archive` 段只配开关、zip 输出根目录、活跃年数和时间窗口。源文件目录一律从 `storage` 读取，不会去读 `watchers` 里的路径。
 
-### 3.4 HTTP 文件下载 API
+| 归档扫描 | 读取的配置 | 不读取 |
+| -------- | ---------- | ------ |
+| 税金单 NL/BE | `storage.{nl\|be}.tax-bill-original` 与 `tax-bill-backup` | `watchers.pdf.*.watch-dir` / `backup-dir` |
+| Export NL/BE | 仅 `storage.{nl\|be}.export` | `watchers.export.*.watch-dir` |
 
-| 功能             | 方法     | 路径                                         | 说明                                                                    |
-| ---------------- | -------- | -------------------------------------------- | ----------------------------------------------------------------------- |
-| 税金单 PDF       | GET      | `/download/pdf/:origin/:target?dc=NL\|BE`    | 与「税金单（新）」接口共用同一套查找逻辑（见 [3.4.1](#341-税金单-pdf-下载查找规则)） |
-| Export XML       | GET      | `/download/xml/:dc/:filename?download=1`     | 按 dc 与文件名（含后缀）查找 Export 文件；`download=1` 时以附件下载     |
-| 税金单（新）     | GET      | `/api/tax-bills/:country/download/:filename` | 按国家与文件名下载；查找规则见 [3.4.1](#341-税金单-pdf-下载查找规则)    |
-| 文件搜索         | POST     | `/search/file`                               | 按条件搜索文件（见 Swagger）                                            |
-| Export 列表/重发 | GET/POST | `/export/list/:dc`、`/export/remover/:dc`    | 列表与重发（见 Swagger）                                                |
-| Swagger          | GET      | `/swagger/*`                                 | API 文档                                                                |
+因此必须保证：
 
-#### 3.4.1 税金单 PDF 下载查找规则
+- `storage.*.tax-bill-original` 与税金单原目录一致（通常等于 `watchers.pdf.*.watch-dir`）
+- `storage.*.tax-bill-backup` 与 `watchers.pdf.*.backup-dir` 一致
+- `storage.*.export` 与 `watchers.export.*.backup-dir` 一致
 
-两个税金单下载接口均调用 `TaxBillService.FindTaxBillFile`，**仅使用** `storage.*.tax-bill-original` 与 `storage.*.tax-bill-backup`，**不读取** `watchers.pdf.*.watch-dir`（监听目录与 Web 下载目录解耦，部署时需分别配置）。
+若 `storage` 和监听备份路径写成两个不同目录，新文件会进监听备份目录，归档却去扫 `storage`，超期文件不会被打进 zip。
 
-| 配置项 | 含义 | 典型路径 |
-| ------ | ---- | -------- |
-| `storage.{nl\|be}.tax-bill-original` | 原目录：历史/平铺 PDF，上线监听备份前的文件 | 常与 `watch-dir` 相同 |
-| `storage.{nl\|be}.tax-bill-backup` | 备份根目录：归档结构为 `{backup}/YYYY/MM/` | 与 `watchers.pdf.*.backup-dir` 一致 |
+### 3.3 `archive.sources` 怎么用
 
-兼容：若未配置 `tax-bill-backup`，可回退使用旧字段 `storage.*.tax-bill`（视为备份根目录）。
+多数现场**不用写** `sources`。省略后，程序按已启用的监听自动生成来源，再按上表去 `storage` 取目录：
 
-**文件名约定**
+| 自动 id | 生成条件 |
+| ------- | -------- |
+| `tax-bill-nl` / `tax-bill-be` | 对应国家税金单监听已启用，且 `storage` 里配了原目录或备份目录 |
+| `export-nl` / `export-be` | 对应国家 Export 监听已启用，且 `storage.*.export` 非空 |
 
-- **无前缀**（原始名）：如 `DI-18-AI-2026-00441622.pdf`
-- **带 `yyyyMM_` 前缀**（备份名）：如 `202605_DI-18-AI-2026-00441622.pdf`（与监听归档命名一致）
+某国 `watchers.pdf.be.enabled: false` 时，不会生成 `tax-bill-be`。NCC 只开 NL 就会只归档 NL。
 
-**查找顺序**
+只有要**排除**某个来源时才手写，例如只归档荷兰税金单：
 
-| 请求文件名 | 步骤 | 目录 | 查找用的文件名 | 说明 |
-| ---------- | ---- | ---- | -------------- | ---- |
-| 含 `yyyyMM_` | 1 | `tax-bill-backup/YYYY/MM/` | 请求全名 | 按前缀解析年月，在对应归档目录查找 |
-| 含 `yyyyMM_` | 2 | `tax-bill-original` | **去掉 `yyyyMM_` 前缀**后的原名 | 未备份的历史文件（请求带前缀但磁盘上仍为原名） |
-| 含 `yyyyMM_` | 3 | `tax-bill-original` | 请求全名 | 重放监听等场景 |
-| 含 `yyyyMM_` | 4 | `tax-bill-backup`（根） | 请求全名 | 兜底 |
-| 无前缀 | 1 | `tax-bill-original` | 请求全名 | 精确匹配，同目录下不区分 `.pdf` 大小写 |
-| 无前缀 | 2 | `tax-bill-backup/20*/**/` | `*_请求全名` | 在备份树中匹配 `yyyyMM_` + 原名；多条时取字典序最后一条 |
-| 无前缀 | 3 | `tax-bill-backup`（根） | 请求全名 | 平铺兜底 |
+```yaml
+archive:
+  enabled: true
+  root-dir: C:/RattlerArchive
+  sources:
+    - id: tax-bill-nl
+      kind: tax-bill
+      country: NL
+```
 
-**日志**
+`id` 会成为 zip 子目录名，也是 `/api/archives` 里的 `source`。**不要把磁盘路径写进 `sources`。**
 
-每次下载会在日志中记录 `originalDir`、`backupDir` 及每一步尝试结果（目录、查找名、命中/未命中），便于排查配置与文件位置。成功为 `Info`，失败为 `Warn`。
-
-**部署注意**
-
-从旧版单字段 `storage.*.tax-bill` 升级时，请拆分为 `tax-bill-original` 与 `tax-bill-backup`；现场 `config-test.yaml`、`config-win-*.yaml` 等需与 `config.yaml` 示例同步修改。
+活跃期默认近 3 个自然年：2026 年则归档 mtime 早于 `2024-01-01` 的文件。窗口默认 `05:00`–`09:00`。zip 路径：`<root-dir>/<id>/<YYYY>/<YYYY-MM>.zip`。`root-dir` 是 zip 输出位置，不要放进业务备份目录内部。
 
 ---
 
-## 四、配置文件说明
+## 4. 接口
 
-配置文件默认名为 `.rattler.yaml`，可通过启动参数 `--config` 指定路径。以下为各段含义。
+详细字段见运行后的 Swagger：`http://localhost:7003/swagger/index.html`。
 
-### 4.1 基本服务
+旧路径保持兼容。新接入优先用右侧别名。
 
-| 参数   | 类型 | 说明                         |
-| ------ | ---- | ---------------------------- |
-| `port` | int  | HTTP 服务监听端口，默认 7003 |
+| 功能 | 兼容路径 | 规范路径 |
+| ---- | -------- | -------- |
+| 税金单下载 | `GET /download/pdf/:origin/:target?dc=NL\|BE` | `GET /api/tax-bills/:country/files/:filename` |
+| 税金单下载（旧新） | `GET /api/tax-bills/:country/download/:filename` | 同上 |
+| Export 下载 | `GET /download/xml/:dc/:filename` | `GET /api/export-files/:country/files/:filename` |
+| 文件搜索 | `POST /search/file` | `POST /api/files/search` |
+| Export 列表 | `GET /export/list/:dc` | `GET /api/export-files/:country` |
+| Export 重发 | `POST /export/remover/:dc` | `POST /api/export-files/:country/resend` |
+| 归档列表 | — | `GET /api/archives?from=YYYY-MM&to=YYYY-MM&source=` |
+| 归档下载 | — | `GET /api/archives/:source/:year/:month/download` |
 
-### 4.2 日志
+调用方继续传原始文件名，不必改成 `yyyyMM_` 前缀。`keep-original: false` 时，下载会先查原目录，再查备份目录。
 
-| 参数            | 类型   | 说明                                          |
-| --------------- | ------ | --------------------------------------------- |
-| `log.level`     | string | 日志级别：`debug` / `info` / `warn` / `error` |
-| `log.directory` | string | 日志文件所在目录，如 `out/log/`               |
-
-### 4.3 临时目录
-
-| 参数      | 类型   | 说明                       |
-| --------- | ------ | -------------------------- |
-| `tmp-dir` | string | 临时文件目录，如 `out/tmp` |
-
-### 4.4 监听任务（watchers）
-
-| 参数                     | 类型 | 说明                                                   |
-| ------------------------ | ---- | ------------------------------------------------------ |
-| `watchers.watch-subdirs` | bool | 是否递归监听子目录，默认 `false`，仅监听配置的目录本身 |
-
-**监听层文件就绪（Export / PDF 共用）**
-
-| 参数                                          | 类型 | 说明                                       |
-| --------------------------------------------- | ---- | ------------------------------------------ |
-| `watchers.file-readiness.max-attempts`        | int  | FileProcessor 轮询上限，默认 40            |
-| `watchers.file-readiness.poll-interval-ms`    | int  | 轮询间隔（毫秒），默认 500                 |
-| `watchers.file-readiness.stability-required-hits` | int | 连续多少次大小相同视为稳定，默认 2     |
-
-**Export（XML）**
-
-| 参数                                          | 类型 | 说明                                       |
-| --------------------------------------------- | ---- | ------------------------------------------ |
-| `watchers.export.xml-readiness.max-attempts`  | int  | 业务层读取重试次数，默认 8                 |
-| `watchers.export.xml-readiness.check-interval-ms` | int | 重试间隔（毫秒），默认 1500              |
-| `watchers.export.xml-readiness.min-content-size` | int | 最小内容大小（字节），默认 16           |
-
-| 参数                            | 类型   | 说明                   |
-| ------------------------------- | ------ | ---------------------- |
-| `watchers.export.enabled`       | bool   | 是否启用 Export 监听   |
-| `watchers.export.nl.enabled`    | bool   | 是否启用荷兰 Export    |
-| `watchers.export.nl.watch-dir`  | string | 荷兰 Export 监听目录   |
-| `watchers.export.nl.backup-dir` | string | 荷兰 Export 备份目录   |
-| `watchers.export.be.enabled`    | bool   | 是否启用比利时 Export  |
-| `watchers.export.be.watch-dir`  | string | 比利时 Export 监听目录 |
-| `watchers.export.be.backup-dir` | string | 比利时 Export 备份目录 |
-
-**PDF（税金单）**
-
-| 参数                                          | 类型 | 说明                                       |
-| --------------------------------------------- | ---- | ------------------------------------------ |
-| `watchers.pdf.tax-info-publish.enabled`       | bool | 是否解析税金单并发布到 Export MQ           |
-| `watchers.pdf.tax-info-publish.max-attempts`  | int  | 解析前就绪/重试次数，默认 8                |
-| `watchers.pdf.tax-info-publish.check-interval-ms` | int | 重试间隔（毫秒），默认 1500              |
-| `watchers.pdf.tax-info-publish.min-content-size` | int | 最小 PDF 大小（字节），默认 1024          |
-
-| 参数                            | 类型   | 说明                                                                                                                                         |
-| ------------------------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| `watchers.pdf.enabled`          | bool   | 是否启用税金单监听                                                                                                                           |
-| `watchers.pdf.nl.enabled`       | bool   | 是否启用荷兰税金单                                                                                                                           |
-| `watchers.pdf.nl.watch-dir`     | string | 荷兰税金单监听目录                                                                                                                           |
-| `watchers.pdf.nl.backup-dir`    | string | 荷兰税金单备份目录                                                                                                                           |
-| `watchers.pdf.nl.keep-original` | bool   | 是否在监听目录保留原文件（复制到备份）；为 true 时原路径与 backup 都有新文件，适合将原路径作为 Caddy「不按日期」根目录（ASL 等历史文件场景） |
-| `watchers.pdf.be.*`             | -      | 同上，对应比利时                                                                                                                             |
-
-### 4.5 存储目录（storage）
-
-供 HTTP 下载使用的路径；税金单 PDF 需配置原目录与备份目录（见 [3.4.1](#341-税金单-pdf-下载查找规则)）。
-
-| 参数                            | 类型   | 说明                                                         |
-| ------------------------------- | ------ | ------------------------------------------------------------ |
-| `storage.nl.tax-bill-original`  | string | 荷兰税金单原目录（平铺，无前缀文件名下载）                     |
-| `storage.nl.tax-bill-backup`    | string | 荷兰税金单备份根目录（`YYYY/MM/`，带 `yyyyMM_` 前缀下载）    |
-| `storage.nl.tax-bill`           | string | （已废弃）未配置 `tax-bill-backup` 时作为备份根目录兼容回退 |
-| `storage.nl.export`             | string | 荷兰 Export XML 对外提供下载的根目录                         |
-| `storage.be.tax-bill-original`  | string | 比利时税金单原目录                                           |
-| `storage.be.tax-bill-backup`    | string | 比利时税金单备份根目录                                       |
-| `storage.be.tax-bill`           | string | （已废弃）兼容回退                                           |
-| `storage.be.export`             | string | 比利时 Export XML 对外提供下载的根目录                       |
-
-### 4.6 导入（import）
-
-| 参数             | 类型   | 说明                                       |
-| ---------------- | ------ | ------------------------------------------ |
-| `import.xml-dir` | string | Import 报关 XML 落盘目录，SoftPak 从此读取 |
-
-### 4.7 文件移动队列（file-mover）
-
-| 参数                      | 类型   | 说明                              |
-| ------------------------- | ------ | --------------------------------- |
-| `file-mover.enabled`      | bool   | 是否启用异步文件移动队列          |
-| `file-mover.queue-size`   | int    | 队列缓冲大小                      |
-| `file-mover.queue-name`   | string | 队列名称，用于日志                |
-| `file-mover.worker-count` | int    | 工作协程数，建议不超过 CPU 核心数 |
-
-### 4.8 RabbitMQ（rabbitmq）
-
-| 参数                             | 类型   | 说明                                          |
-| -------------------------------- | ------ | --------------------------------------------- |
-| `rabbitmq.url`                   | string | 连接 URL，如 `amqp://user:password@host:5672` |
-| `rabbitmq.heartbeat`             | string | 心跳间隔，如 `10s`                            |
-| `rabbitmq.connection-timeout`    | string | 连接超时                                      |
-| `rabbitmq.max-connections`       | int    | 最大连接数                                    |
-| `rabbitmq.max-channels-per-conn` | int    | 每连接最大通道数                              |
-| `rabbitmq.auto-reconnect`        | bool   | 是否自动重连                                  |
-| `rabbitmq.reconnect-interval`    | string | 重连间隔                                      |
-| `rabbitmq.prefetch-count`        | int    | 消费者预取数                                  |
-| `rabbitmq.auto-ack`              | bool   | 是否自动 ack                                  |
-| `rabbitmq.import.consumer`       | string | 导入消费者名称                                |
-| `rabbitmq.import.exchange`       | string | 导入交换机                                    |
-| `rabbitmq.import.exchange-type`  | string | 导入交换机类型，如 `topic`                    |
-| `rabbitmq.import.queue`          | string | 导入队列名                                    |
-| `rabbitmq.export.exchange`       | string | 导出交换机                                    |
-| `rabbitmq.export.exchange-type`  | string | 导出交换机类型                                |
-| `rabbitmq.export.queue`          | string | 导出队列名前缀（如按 NL/BE 区分时使用）       |
-
-> **注意**：`rabbitmq.url` 中若密码含特殊字符，请使用单引号包裹整段 URL，并按 AMQP 规范转义。
+税金单查找顺序（简）：带 `yyyyMM_` 的请求先查对应 `backup/YYYY/MM/`；无前缀则先查原目录，再在备份树匹配 `*_原名`。磁盘已归档时，旧下载接口保持原失败状态码，正文提示 zip 下载路径。归档 zip 只整包下载，不抽取单文件。
 
 ---
 
-## 五、命令与运行
-
-### 5.1 查看帮助
+## 5. 运行
 
 ```bash
-rattler --help
-rattler --config /path/to/config.yaml --help
-```
-
-### 5.2 直接运行（前台）
-
-```bash
-rattler
-# 或指定配置
 rattler --config config.yaml
+rattler archive --config config.yaml
 ```
 
-默认会加载当前目录或 Viper 搜索路径下的 `.rattler.yaml`；`--config` 可指定为绝对或相对路径。
+主服务：HTTP + MQ + 监听。归档必须另起进程。
 
-### 5.3 Windows 服务与生产部署
-
-在 Windows 上建议使用 **NSSM** 将 Rattler 安装为系统服务，便于开机自启与统一管理。详细步骤、NSSM 安装与常用命令见 **[DEPLOY.md](DEPLOY.md)**。
-
----
-
-## 六、税金单静态文件服务（Caddy）
-
-Rattler 自身提供 HTTP API 下载税金单；若需要将**税金单目录**以静态站点方式对外提供（例如固定 URL 格式、CDN、统一域名），可使用 **Caddy** 将税金单目录发布为静态文件服务。
-
-Caddy 需**同时支持**两种访问方式（ASL 等场景下存在大量历史税金文件在原路径，无法一次性迁到按年月路径）：
-
-- **按日期**：URL `/202505_xxx.pdf` → 在 `tax-bill-backup/2025/05/202505_xxx.pdf` 提供；
-- **不按日期**：URL `/任意文件名.pdf` → 在**原路径**根目录（`storage.*.tax-bill-original`）直接提供。
-
-配置时「按日期」根对应 `storage.*.tax-bill-backup`（与 `watchers.pdf.*.backup-dir` 一致），「不按日期」根对应 `storage.*.tax-bill-original`；`keep-original: true` 时新文件也保留在原路径，便于统一从原路径访问。通过 Rattler HTTP API 下载时，查找逻辑见 [3.4.1](#341-税金单-pdf-下载查找规则)。示例与 Windows 下 Caddy 安装、NSSM 部署及 Caddyfile 双根配置见 **[DEPLOY.md](DEPLOY.md)**。
+```bash
+make build          # 当前平台 → tmp/build/
+make win            # Windows amd64
+make pack           # 生成 deploy/，zip 在 tmp/out/
+make swagger        # 生成 internal/swagger/
+```
 
 ---
 
-## 七、开发与构建
+## 6. 归档如何执行
 
-- 依赖：Go 1.23+
-- 构建：`make build` 或 `go build -o build/rattler .`
-- Windows 64 位：`make build-windows`，产物在 `build/rattler-windows-amd64.exe`
-- API 文档：运行后访问 `http://localhost:7003/swagger/index.html`（端口以配置为准）
+归档由独立进程 `rattler archive` 常驻执行，和主服务读同一份配置。它不会替代监听或下载。
+
+### 6.1 什么时候动手
+
+进程大约每 30 秒看一次当前时间（服务器本地时间）：
+
+- **窗口外**（默认 09:00 到次日 05:00）：不扫盘、不搬文件，只休眠。
+- **窗口内**（默认 05:00–09:00）：开始一轮归档。
+- 到了窗口结束时刻：如果正在处理某个月，会把该月做完并校验，然后停下，不再开下一个月。
+
+所以历史文件很多时，会连续多个清晨处理，属正常。
+
+### 6.2 一轮里做什么
+
+窗口打开后，按下面顺序执行：
+
+1. **盘点（只读）**  
+   扫描各来源目录，在 `rattler-archive.log` 里记下：超期文件数、体积、按年月分布、原目录与备份重复数。此时还不移动文件。
+
+2. **确定扫哪里**  
+   税金单扫 `storage` 的原目录和备份目录；Export 只扫 `storage.*.export`。不扫 Export 监听目录，也不读 `watchers` 路径。
+
+3. **把同一份文件认成一组**  
+   去掉文件名上的 `yyyyMM_` 前缀后，按原名配对。原目录和备份目录各有一份时，视为同一文件。年龄取这组里**最早**的修改时间。打进 zip 时优先保留备份目录那一份（通常带 `yyyyMM_` 前缀）。
+
+4. **判断是否超期**  
+   默认保留近 3 个自然年。2026 年的截止时刻是 `2024-01-01 00:00:00`：修改时间早于它的才归档，当天及之后的留下。只看 mtime，不看目录名或文件名里的年月。
+
+5. **按月份打包**  
+   超期文件按 mtime 的年、月分组，从最老的月份做到最近的月份。例如：
+   `C:/RattlerArchive/tax-bill-nl/2023/2023-05.zip`  
+   这里的 `2023-05` 是文件 mtime 的年月，不一定等于备份目录 `YYYY/MM`。
+
+6. **单月处理**  
+   对每一个月：
+   1. 检查归档盘空间，不够就停，源文件不动。
+   2. 把该保留的那一份移到 `<root-dir>/<id>/.staging/<YYYY-MM>/`。
+   3. 写入或追加到该月 zip；包内已有同名文件则跳过。
+   4. 打开 zip，确认这批文件都在包里。
+   5. 校验通过后，删除 staging 散文件，并删除另一侧重复副本。
+   6. 任一步失败：不删仍在源目录或 staging 里的文件，写错误日志，下一窗口再试。
+
+### 6.3 归档之后怎么取文件
+
+- 散文件已不在原目录/备份目录。
+- 按文件名下载会失败，正文提示对应 zip 路径。
+- 查验用 `GET /api/archives?from=YYYY-MM&to=YYYY-MM` 列出 zip，再整包下载。不提供从 zip 抽出单个文件。
+
+日志看 `{log.directory}/rattler-archive.log`。出现 `inventory` 表示在盘点，`archive file staged` 表示开始搬文件，`archive zip verified` 表示该月 zip 已校验通过。
 
 ---
 
-## 八、许可证
+## 7. 归档重要事项
 
-见 [LICENSE](LICENSE) 文件。
+1. **归档不另配源目录。** 税金单扫 `storage` 的原目录+备份目录；Export 只扫 `storage.*.export`。`archive.root-dir` 只放生成的 zip。
+2. **`storage` 必须和监听备份路径一致。** 归档不读 `watchers` 路径；两边不一致时，文件会留在监听备份目录里，归档扫不到。
+3. **主服务和归档服务必须同时运行，且共用同一份配置。** 只启 `rattler` 不会打 zip。
+4. **只按文件修改时间判断是否超期。** 默认保留近 3 个自然年；目录名里的年月不作为归档依据。
+5. **同一文件在原目录和备份目录各有一份时，zip 里只留一份。**
+6. **已归档后不能再按单文件下载。** 旧下载接口保持原失败状态码，正文提示 zip 路径；查验用 `/api/archives` 整包下载。
+7. **不要手工改 `<root-dir>/<id>/.staging`。** 那是打 zip 的暂存区。
+8. **历史存量会连续多个清晨处理。** 窗口仍是 05:00–09:00，属预期。
+9. **目录年月已超期、但 mtime 仍在活跃期的文件，第一期只盘点、不自动归档。**
+10. 上线后 `keep-original` 设为 `false`。调用方继续传原始文件名。
+
+其他注意：`tax-bill-original` 与 `tax-bill-backup` 必须分开；Windows 路径含反斜杠时给 YAML 值加引号。

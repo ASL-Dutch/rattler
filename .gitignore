@@ -1,37 +1,49 @@
-./**
-../**
-.git/**
-.idea/**
-.rattler-local/**
+# Build / package
+tmp/build/
+tmp/out/
+deploy/
+build/
+dist/
+*.exe
+*.test
+*.out
+bin/
+
+# Local scratch (keep placeholders)
+tmp/**
+!tmp/cases/
+!tmp/logs/
+!tmp/run/
+!tmp/data/
+!tmp/**/.gitkeep
+out/
+
+# IDE / OS
+.idea/
+.vscode/
 .DS_Store
+*.swp
 
-**test**
-**local**
-**dev**
-**.sum
-
-
-# Project exclude paths
+# Local / site configs (do not commit secrets)
+.rattler-local/**
 .rattler-win.yaml
 .rattler-test.yaml
 rattler-ncc-win.yaml
 rattler-win.yaml
 *win-*.yaml
 *test.yaml
-
 file_structure_ncc.md
 
-# Caddy
-Caddyfile
-Caddyfile-win
-Caddyfile-linux
+# Historical Caddy leftovers at old root names
+/Caddyfile
+/Caddyfile-win
+/Caddyfile-linux
+/Caddyfile-dev
 
-# build
-build/
-dist/
-out/
-
+# Archives generated locally
 *.zip
+!nssm-2.24.zip
 
-# docs
-docs/**
+# Swagger dumps (docs.go is compiled in, keep it)
+internal/swagger/swagger.json
+internal/swagger/swagger.yaml

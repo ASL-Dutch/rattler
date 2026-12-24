@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"fmt"
 	"net/http"
 	"strings"
 
@@ -24,7 +23,9 @@ import (
 // @Router       /export/list/{dc} [get]
 func ExportListenFiles(c echo.Context) (err error) {
 	dc := strings.ToUpper(c.Param("dc"))
-	fmt.Println(dc)
+	if dc == "" {
+		dc = strings.ToUpper(c.Param("country"))
+	}
 
 	data, err := service.ExportListenDicFiles(dc)
 	if err != nil {
@@ -55,6 +56,9 @@ func ExportListenFiles(c echo.Context) (err error) {
 // @Router       /export/remover/{dc} [post]
 func ExportFileResend(c echo.Context) (err error) {
 	dc := strings.ToUpper(c.Param("dc"))
+	if dc == "" {
+		dc = strings.ToUpper(c.Param("country"))
+	}
 	if dc == "" {
 		return c.JSON(http.StatusBadRequest, "The declare country is required.")
 	}
